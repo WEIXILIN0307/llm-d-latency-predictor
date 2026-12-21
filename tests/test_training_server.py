@@ -121,6 +121,70 @@ def test_training_prediction_preserves_legacy_field_filter():
     assert serving_prediction.decode_tokens_in_flight == 23
 
 
+@pytest.mark.parametrize("encoder", [False, True])
+@pytest.mark.parametrize("tokens", [False, True])
+def test_feature_plan_preserves_model_column_order(encoder, tokens):
+    from types import SimpleNamespace
+
+    from common.feature_plan import feature_columns
+
+    flags = SimpleNamespace(ENABLE_ENCODER_FEATURES=encoder, ENABLE_TOKEN_IN_FLIGHT_FEATURES=tokens)
+    common = ["is_queued", "kv_cache_percentage", "input_token_length", "num_request_waiting", "num_request_running"]
+    if tokens:
+        common += ["prefill_tokens_in_flight", "decode_tokens_in_flight"]
+    expected_ttft = (
+        common
+        + (["encoder_matched_size", "encoder_input_size"] if encoder else [])
+        + ["prefix_cache_score", "effective_input_tokens", "prefill_score_bucket", "pod_type_cat"]
+    )
+    assert feature_columns("ttft", flags) == expected_ttft
+    assert feature_columns("tpot", flags) == common + ["num_tokens_generated", "pod_type_cat"]
+    assert feature_columns("ttft", flags, noqueue=True) == [
+        name for name in expected_ttft if name not in {"is_queued", "num_request_waiting"}
+    ]
+
+
+def test_mixed_historical_rows_are_filled_before_dropping_missing_data():
+    from common.feature_plan import training_frame
+
+    old = _make_sample(1)
+    current = _make_sample(2)
+    for name in ("encoder_input_size", "encoder_matched_size", "prefill_tokens_in_flight", "decode_tokens_in_flight"):
+        old.pop(name)
+    current["predicted_ttft_ms"] = None
+    frame = training_frame([old, current], "ttft", ts.settings)
+    assert len(frame) == 2
+    assert frame["encoder_input_size"].tolist() == [0, 0]
+    assert "predicted_ttft_ms" not in frame
+    assert "encoder_input_size" not in old
+
+
+@pytest.mark.parametrize("target", ["ttft", "tpot"])
+def test_named_legacy_artifacts_accept_current_feature_plan(tmp_path, target):
+    from types import SimpleNamespace
+
+    import joblib
+    from sklearn.linear_model import BayesianRidge
+    from sklearn.preprocessing import StandardScaler
+
+    from common.feature_plan import align_features, prepare_features
+
+    rows = ts.pd.DataFrame([_make_sample(index) for index in range(8)])
+    old_flags = SimpleNamespace(ENABLE_ENCODER_FEATURES=False, ENABLE_TOKEN_IN_FLIGHT_FEATURES=False)
+    old = prepare_features(rows.copy(), target, old_flags).drop(columns=["prefill_score_bucket"], errors="ignore")
+    old = ts.pd.get_dummies(old, columns=["pod_type_cat"], prefix="pod_type", drop_first=False)
+    scaler = StandardScaler().fit(old)
+    model = BayesianRidge().fit(scaler.transform(old), rows[f"actual_{target}_ms"])
+    path = tmp_path / "legacy.joblib"
+    joblib.dump((model, scaler), path)
+    model, scaler = joblib.load(path)
+    expected = model.predict(scaler.transform(old))
+    current = prepare_features(rows.copy(), target, ts.settings).drop(columns=["prefill_score_bucket"], errors="ignore")
+    current = ts.pd.get_dummies(current, columns=["pod_type_cat"], prefix="pod_type", drop_first=False)
+    actual = model.predict(scaler.transform(align_features(current, model, scaler)))
+    ts.np.testing.assert_allclose(expected, actual, rtol=1e-12, atol=1e-12)
+
+
 @pytest.fixture()
 def configured_settings(tmp_path, monkeypatch):
     """Redirect model artifacts to tmp_path, lower sample thresholds, and pin env-driven settings for unit tests."""
