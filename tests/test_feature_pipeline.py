@@ -24,7 +24,7 @@ import pytest
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
 import training.training_server as ts
-from common.feature_plan import align_features, prepare_features, raw_frames
+from common.feature_plan import align_features, prepare_features, raw_frames, validate_model_features
 from common.protocol import latency_pb2 as pb
 from common.protocol.models import request_model
 from common.types import ModelType, QueueGatedModel
@@ -94,6 +94,29 @@ def test_plain_and_fast_paths_preserve_their_inflight_feature_behavior(monkeypat
             assert (frame["encoder_input_size"] == 9).all()
             assert (frame["encoder_matched_size"] == 4).all()
             assert (frame["pod_type_cat"] == "prefill").all()
+
+
+@pytest.mark.parametrize("target", ["ttft", "tpot"])
+@pytest.mark.parametrize("engine", ["xgboost", "lightgbm"])
+@pytest.mark.parametrize("noqueue", [False, True])
+def test_named_tree_artifacts_keep_predictions_after_optional_columns_are_added(tmp_path, target, engine, noqueue, ps):
+    flags = SimpleNamespace(ENABLE_ENCODER_FEATURES=False, ENABLE_TOKEN_IN_FLIGHT_FEATURES=False)
+    rows = [dict(sample(index % 3), input_token_length=100 + index) for index in range(12)]
+    frame = prepare_features(pd.DataFrame(rows), target, flags)
+    if noqueue:
+        frame = frame.drop(columns=["is_queued", "num_request_waiting"])
+    if engine == "xgboost":
+        model = ps.xgb.XGBRegressor(n_estimators=2, max_depth=2, enable_categorical=True, n_jobs=1)
+    else:
+        model = ps.lgb.LGBMRegressor(n_estimators=2, min_child_samples=1, verbosity=-1, n_jobs=1)
+    model.fit(frame, np.arange(len(rows), dtype=float))
+    path = tmp_path / "legacy.joblib"
+    joblib.dump(model, path)
+    model = joblib.load(path)
+    expected = model.predict(frame)
+    current = prepare_features(pd.DataFrame(rows), target, ps.settings)
+    np.testing.assert_allclose(model.predict(align_features(current, model)), expected)
+    validate_model_features(model, target, ps.settings, noqueue=noqueue)
 
 
 @pytest.mark.parametrize("old_features", [False, True])
@@ -178,6 +201,138 @@ def test_ridge_artifacts_survive_feature_flag_changes(monkeypatch, old_features,
     np.testing.assert_allclose(
         predictor.predict_batch_fast([ps.PredictionRequest(**row) for row in requests]), expected
     )
+
+
+def test_reload_keeps_usable_models_when_new_artifact_requires_unknown_features(tmp_path, monkeypatch, ps):
+    for name in ("TTFT_MODEL", "TPOT_MODEL", "TTFT_SCALER", "TPOT_SCALER"):
+        monkeypatch.setattr(ps.settings, f"LOCAL_{name}_PATH", str(tmp_path / f"{name}.joblib"))
+    monkeypatch.setattr(ps.settings, "ENSEMBLE_MODE", False)
+    predictor = ps.LightweightPredictor()
+    predictor.model_type = ModelType.XGBOOST
+    old = FeatureRegressor()
+    predictor.ttft_model = predictor.tpot_model = old
+    for path in (ps.settings.LOCAL_TTFT_MODEL_PATH, ps.settings.LOCAL_TPOT_MODEL_PATH):
+        incompatible = FeatureRegressor()
+        incompatible.feature_names_in_ = np.asarray(["future_unsupported_feature"])
+        joblib.dump(incompatible, path)
+    assert predictor.load_models() is False
+    assert predictor.ttft_model is old
+    assert predictor.tpot_model is old
+    assert predictor._loaded_checksums == {}
+
+
+def ridge_pair(target, flags, noqueue=False):
+    from sklearn.linear_model import BayesianRidge
+    from sklearn.preprocessing import StandardScaler
+
+    rows = [dict(sample(index % 2), input_token_length=100 + index * 7) for index in range(6)]
+    frame = prepare_features(pd.DataFrame(rows), target, flags)
+    if noqueue:
+        frame = frame.drop(columns=["is_queued", "num_request_waiting"])
+    frame = frame.drop(columns=["prefill_score_bucket"], errors="ignore")
+    frame = pd.get_dummies(frame, columns=["pod_type_cat"], prefix="pod_type", drop_first=False)
+    scaler = StandardScaler().fit(frame)
+    model = BayesianRidge().fit(scaler.transform(frame), np.arange(len(rows)))
+    return model, scaler
+
+
+@pytest.mark.parametrize("target", ["ttft", "tpot"])
+@pytest.mark.parametrize("noqueue", [False, True])
+@pytest.mark.parametrize("mismatch", ["estimator", "coefficients"])
+def test_ridge_pair_dimensions_are_checked_before_activation(target, noqueue, mismatch):
+    flags = SimpleNamespace(ENABLE_ENCODER_FEATURES=False, ENABLE_TOKEN_IN_FLIGHT_FEATURES=False)
+    model, scaler = ridge_pair(target, flags, noqueue)
+    if mismatch == "estimator":
+        from sklearn.linear_model import BayesianRidge
+
+        model = BayesianRidge().fit(np.arange(12).reshape(6, 2), np.arange(6))
+    else:
+        model.coef_ = model.coef_[:-1]
+    with pytest.raises(ValueError, match="dimension"):
+        validate_model_features(model, target, flags, scaler, noqueue=noqueue)
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("target", ["ttft", "tpot"])
+def test_ridge_dimension_failure_retains_serving_state(tmp_path, monkeypatch, ps, warm, target):
+    from sklearn.linear_model import BayesianRidge
+
+    monkeypatch.setattr(ps.settings, "ENSEMBLE_MODE", False)
+    monkeypatch.setattr(ps.settings, "ENABLE_ENCODER_FEATURES", False)
+    monkeypatch.setattr(ps.settings, "ENABLE_TOKEN_IN_FLIGHT_FEATURES", False)
+    predictor = ps.LightweightPredictor()
+    predictor.model_type = ModelType.BAYESIAN_RIDGE
+    for name in ("ttft", "tpot"):
+        model, scaler = ridge_pair(name, ps.settings)
+        joblib.dump(model, getattr(ps.settings, f"LOCAL_{name.upper()}_MODEL_PATH"))
+        joblib.dump(scaler, getattr(ps.settings, f"LOCAL_{name.upper()}_SCALER_PATH"))
+    if warm:
+        assert predictor.load_models()
+    old_refs = (predictor.ttft_model, predictor.tpot_model, predictor.ttft_scaler, predictor.tpot_scaler)
+    old_checksums = predictor._loaded_checksums.copy()
+    old_time = predictor.last_load
+    expected = predictor.predict(sample()) if warm else None
+    incompatible = BayesianRidge().fit(np.arange(12).reshape(6, 2), np.arange(6))
+    joblib.dump(incompatible, getattr(ps.settings, f"LOCAL_{target.upper()}_MODEL_PATH"))
+    assert predictor.load_models() is False
+    assert all(
+        a is b
+        for a, b in zip(
+            old_refs, (predictor.ttft_model, predictor.tpot_model, predictor.ttft_scaler, predictor.tpot_scaler)
+        )
+    )
+    assert predictor._loaded_checksums == old_checksums
+    assert predictor.last_load == old_time
+    assert predictor.is_ready == warm
+    if warm:
+        np.testing.assert_array_equal(predictor.predict(sample()), expected)
+    else:
+        from fastapi import HTTPException
+
+        with pytest.raises(HTTPException) as error:
+            predictor.predict(sample())
+        assert error.value.status_code == 503
+
+
+@pytest.mark.parametrize("target", ["ttft", "tpot"])
+@pytest.mark.parametrize("regime", ["noqueue", "queued"])
+@pytest.mark.parametrize("damage", ["dimension", "missing_model", "missing_scaler", "short_scale"])
+def test_bad_ridge_gated_pair_falls_back_to_valid_single_models(tmp_path, monkeypatch, ps, target, regime, damage):
+    from sklearn.linear_model import BayesianRidge
+
+    monkeypatch.setattr(ps.settings, "ENSEMBLE_MODE", False)
+    predictor = ps.LightweightPredictor()
+    predictor.model_type = ModelType.BAYESIAN_RIDGE
+    for name in ("ttft", "tpot"):
+        model, scaler = ridge_pair(name, ps.settings)
+        joblib.dump(model, getattr(ps.settings, f"LOCAL_{name.upper()}_MODEL_PATH"))
+        joblib.dump(scaler, getattr(ps.settings, f"LOCAL_{name.upper()}_SCALER_PATH"))
+        noqueue_model, noqueue_scaler = ridge_pair(name, ps.settings, noqueue=True)
+        joblib.dump(
+            QueueGatedModel(noqueue_model, model, noqueue_scaler, scaler),
+            getattr(ps.settings, f"LOCAL_{name.upper()}_GATED_MODEL_PATH"),
+        )
+    assert predictor.load_models()
+    expected = predictor.predict(sample())
+    path = getattr(ps.settings, f"LOCAL_{target.upper()}_GATED_MODEL_PATH")
+    gated = joblib.load(path)
+    incompatible = BayesianRidge().fit(np.arange(12).reshape(6, 2), np.arange(6))
+    if damage == "dimension":
+        setattr(gated, f"{regime}_model", incompatible)
+    elif damage == "missing_model":
+        setattr(gated, f"{regime}_model", None)
+    elif damage == "missing_scaler":
+        setattr(gated, f"{regime}_scaler", None)
+    else:
+        scaler = getattr(gated, f"{regime}_scaler")
+        scaler.scale_ = scaler.scale_[:-1]
+    joblib.dump(gated, path)
+    monkeypatch.setattr(ps.settings, "ENSEMBLE_MODE", True)
+    assert predictor.load_models()
+    assert predictor.is_ready
+    assert not predictor.ensemble_active
+    assert predictor.ttft_gated is predictor.tpot_gated is None
+    np.testing.assert_array_equal(predictor.predict(sample()), expected)
 
 
 def test_schema_only_optional_feature_enters_validation_training_and_prediction(monkeypatch):

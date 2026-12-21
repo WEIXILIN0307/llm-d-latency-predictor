@@ -59,7 +59,14 @@ except (ImportError, OSError) as e:
     LIGHTGBM_AVAILABLE = False
     logging.warning("LightGBM not available: %s. Install with: pip install lightgbm", e)
 
-from common.feature_plan import align_features, feature_columns, prepare_features, raw_frames, raw_frames_fast
+from common.feature_plan import (
+    align_features,
+    feature_columns,
+    prepare_features,
+    raw_frames,
+    raw_frames_fast,
+    validate_model_features,
+)
 from common.protocol import latency_pb2 as pb
 from common.protocol.models import request_model
 from common.protocol.schema import required_numeric_fields
@@ -92,10 +99,6 @@ class PredictSettings:
     ENABLE_TOKEN_IN_FLIGHT_FEATURES: bool = (
         os.getenv("LATENCY_ENABLE_TOKEN_IN_FLIGHT_FEATURES", "true").lower() == "true"
     )
-    # On by default. NOTE: a model persisted before these columns existed will fail
-    # on feature-count mismatch until its first retrain, so when rolling this out on
-    # top of an existing deployment, flush or regenerate models (and keep this flag in
-    # sync with the training server). Set to "false" to disable.
     ENABLE_ENCODER_FEATURES: bool = os.getenv("LATENCY_ENABLE_ENCODER_FEATURES", "true").lower() == "true"
 
     # Gated ensemble model paths (each wraps noqueue + queued sub-models)
@@ -404,15 +407,31 @@ class LightweightPredictor:
                 new_ttft_scaler = joblib.load(settings.LOCAL_TTFT_SCALER_PATH)
                 new_tpot_scaler = joblib.load(settings.LOCAL_TPOT_SCALER_PATH)
 
+            validate_model_features(new_ttft, "ttft", settings, new_ttft_scaler)
+            validate_model_features(new_tpot, "tpot", settings, new_tpot_scaler)
+
             new_ttft_gated = new_tpot_gated = None
             new_ensemble_active = False
             if settings.ENSEMBLE_MODE and ensemble_all_present:
                 try:
                     new_ttft_gated = joblib.load(settings.LOCAL_TTFT_GATED_MODEL_PATH)
                     new_tpot_gated = joblib.load(settings.LOCAL_TPOT_GATED_MODEL_PATH)
+                    for target, gated in (("ttft", new_ttft_gated), ("tpot", new_tpot_gated)):
+                        for regime in ("noqueue", "queued"):
+                            scaler = getattr(gated, f"{regime}_scaler")
+                            if self.model_type == ModelType.BAYESIAN_RIDGE and scaler is None:
+                                raise ValueError(f"Missing {target} {regime} Ridge scaler")
+                            validate_model_features(
+                                getattr(gated, f"{regime}_model"),
+                                target,
+                                settings,
+                                scaler,
+                                noqueue=regime == "noqueue",
+                            )
                     new_ensemble_active = True
                     logging.info("Gated ensemble models loaded successfully")
                 except Exception as e:
+                    new_ttft_gated = new_tpot_gated = None
                     logging.warning(f"Failed to load gated ensemble models, using single model: {e}")
 
             # Hold the lock only for the pointer swap — microseconds, not milliseconds.

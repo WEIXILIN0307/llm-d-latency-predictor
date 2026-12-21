@@ -53,7 +53,14 @@ except (ImportError, OSError) as e:
     lgb = None
     logging.warning("LightGBM not available: %s. Please install with: pip install lightgbm", e)
 
-from common.feature_plan import align_features, feature_columns, prepare_features, raw_frames, training_frame
+from common.feature_plan import (
+    align_features,
+    feature_columns,
+    prepare_features,
+    raw_frames,
+    training_frame,
+    validate_model_features,
+)
 from common.protocol import latency_pb2 as pb
 from common.protocol.json_codec import from_dict, marshal
 from common.protocol.models import request_model
@@ -90,10 +97,6 @@ class Settings:
     ENABLE_TOKEN_IN_FLIGHT_FEATURES: bool = (
         os.getenv("LATENCY_ENABLE_TOKEN_IN_FLIGHT_FEATURES", "true").lower() == "true"
     )
-    # On by default. NOTE: a model persisted before these columns existed will fail
-    # on feature-count mismatch until its first retrain, so when rolling this out on
-    # top of an existing deployment, flush or regenerate models (and keep this flag in
-    # sync with the prediction server). Set to "false" to disable.
     ENABLE_ENCODER_FEATURES: bool = os.getenv("LATENCY_ENABLE_ENCODER_FEATURES", "true").lower() == "true"
 
     # Gated ensemble model paths (each wraps noqueue + queued sub-models)
@@ -1208,6 +1211,8 @@ class LatencyPredictor:
 
                 if not self.is_ready:
                     raise RuntimeError("Failed to initialize models/scalers")
+                validate_model_features(self.ttft_model, "ttft", settings, self.ttft_scaler)
+                validate_model_features(self.tpot_model, "tpot", settings, self.tpot_scaler)
         except Exception as e:
             logging.error(f"Critical error in load_models: {e}", exc_info=True)
             raise

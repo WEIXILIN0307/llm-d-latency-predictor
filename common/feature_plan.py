@@ -146,3 +146,28 @@ def align_features(frame: pd.DataFrame, model, scaler=None) -> pd.DataFrame:
     for name in missing:
         frame[name] = optional[name]
     return frame[expected]
+
+
+def validate_model_features(model, target: str, settings, scaler=None, noqueue: bool = False):
+    """Check an artifact before publishing it to prediction workers."""
+    if not callable(getattr(model, "predict", None)):
+        raise ValueError(f"Missing or invalid {target} estimator")
+    row = {field.name: default_for(field) for field in raw_fields(target, settings)}
+    frame = prepare_features(pd.DataFrame([row]), target, settings)
+    frame = frame[feature_columns(target, settings, noqueue=noqueue)]
+    if scaler is not None:
+        frame = frame.drop(columns=["prefill_score_bucket"], errors="ignore")
+        frame = pd.get_dummies(frame, columns=["pod_type_cat"], prefix="pod_type", drop_first=False)
+    aligned = align_features(frame, model, scaler)
+    if scaler is not None:
+        columns = len(aligned.columns)
+        for owner in (scaler, model):
+            if getattr(owner, "n_features_in_", columns) != columns:
+                raise ValueError("Ridge model/scaler feature dimension mismatch")
+        if np.shape(model.coef_) != (columns,):
+            raise ValueError("Ridge coefficient dimension does not match its scaler")
+        for values in (scaler.mean_, scaler.scale_):
+            if np.shape(values) != (columns,) or not np.isfinite(values).all():
+                raise ValueError("Invalid Ridge scaler values or dimension")
+        if np.any(scaler.scale_ <= 0):
+            raise ValueError("Ridge scaler requires positive scales")
